@@ -1,0 +1,117 @@
+name: Release the skill bundle
+
+# Cuts a GitHub release with a consumable zip every time the skill's own
+# files change on main. The zip unpacks as `model-council/`, so it can be
+# dropped straight into a skills directory, diffed against the live
+# product, or archived. A step summary shows the receipts for every run.
+on:
+  push:
+    branches: [main]
+    paths:
+      - "model-council/**"
+  workflow_dispatch: {} # manual re-cut of the current state, same artifact
+
+permissions:
+  contents: write # create the tag + release
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2 # so HEAD^ exists for the changed-files list
+
+      - name: Derive the release tag
+        id: tag
+        run: |
+          short="${GITHUB_SHA::7}"
+          tag="skill-$(date -u +%Y%m%d)-${short}"
+          echo "tag=${tag}"     >> "$GITHUB_OUTPUT"
+          echo "short=${short}" >> "$GITHUB_OUTPUT"
+
+      - name: Zip the skill
+        id: zip
+        run: |
+          zip -r model-council-skill.zip model-council/
+          shasum -a 256 model-council-skill.zip | tee SHA256SUMS.txt
+          echo "sha=$(cut -d' ' -f1 < SHA256SUMS.txt)"            >> "$GITHUB_OUTPUT"
+          echo "size=$(du -h model-council-skill.zip | cut -f1)"  >> "$GITHUB_OUTPUT"
+
+      - name: List what changed in this push
+        id: changed
+        run: |
+          {
+            echo "files<<EOF"
+            if git rev-parse --verify -q HEAD^ >/dev/null; then
+              git diff --name-only HEAD^ HEAD -- model-council/
+            else
+              # first commit, or a manual run on a shallow history: list the bundle
+              git ls-files model-council/
+            fi
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Create the release
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.tag.outputs.tag }}
+        run: |
+          if gh release view "$TAG" --json tagName >/dev/null 2>&1; then
+            # same-commit re-run (workflow_dispatch): the release exists; do not duplicate it
+            echo "created=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo "Snapshot of \`model-council/\` at ${GITHUB_SHA}."
+            echo
+            echo "The zip unpacks as \`model-council/\`. SHA-256 of the zip is in \`SHA256SUMS.txt\`:"
+            echo
+            echo '```'
+            cat SHA256SUMS.txt
+            echo '```'
+            echo
+            echo "Changed in this push:"
+            echo
+            echo '```'
+            echo "${{ steps.changed.outputs.files }}"
+            echo '```'
+          } > NOTES.md
+          gh release create "$TAG" \
+            model-council-skill.zip SHA256SUMS.txt \
+            --title "Model Council skill — $(date -u +%Y-%m-%d) (${{ steps.tag.outputs.short }})" \
+            --notes-file NOTES.md
+          echo "created=true" >> "$GITHUB_OUTPUT"
+
+      - name: Step summary
+        run: |
+          {
+            if [ "${{ steps.release.outputs.created }}" = "true" ]; then
+              echo "## 📦 Skill bundle released: \`${{ steps.tag.outputs.tag }}\`"
+              echo
+              echo "[Open the release](${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ steps.tag.outputs.tag }})"
+            else
+              echo "## ⏭️ No new release"
+              echo
+              echo "A release for this commit already exists: \`${{ steps.tag.outputs.tag }}\` — nothing was duplicated."
+            fi
+            echo
+            echo "| Receipt | Value |"
+            echo "|---|---|"
+            echo "| Commit | \`${GITHUB_SHA}\` |"
+            echo "| Zip size | ${{ steps.zip.outputs.size }} |"
+            echo "| SHA-256 | \`${{ steps.zip.outputs.sha }}\` |"
+            echo
+            echo "### In the bundle"
+            echo
+            echo '```'
+            wc -l model-council/* | sed 's|model-council/||'
+            echo '```'
+            echo
+            echo "### Changed in this push"
+            echo
+            echo '```'
+            echo "${{ steps.changed.outputs.files }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
